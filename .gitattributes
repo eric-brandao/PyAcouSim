@@ -1,0 +1,17 @@
+# Automatically normalize text files
+* text=auto
+
+# Use LF for source code and documentation
+*.py text eol=lf
+*.rst text eol=lf
+*.md text eol=lf
+*.toml text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+
+# Linux/macOS build scripts
+Makefile text eol=lf
+*.sh text eol=lf
+
+# Windows build scripts
+*.bat text eol=crlf

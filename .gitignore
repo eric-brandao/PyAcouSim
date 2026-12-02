@@ -1,0 +1,52 @@
+# Python bytecode
+__pycache__/
+*.pyc
+
+# Python package/build artifacts
+*.egg-info/
+build/
+dist/
+
+# Python generated files
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Distribution files
+build/
+dist/
+
+# Test artifacts
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Jupyter temporary files
+.ipynb_checkpoints/
+
+# IDEs
+.vscode/
+.idea/
+.spyproject/
+
+# Operating systems
+.DS_Store
+Thumbs.db
+
+# Local configuration and credentials
+.env
+.env.*
+
+# Sphinx build artifacts
+docs/_build/
+
+# matlab asv
+*.asv
+
+# documentation of notebooks
+/docs/_notebooks/

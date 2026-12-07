@@ -8,4 +8,6 @@ available in PyAcouSim.
    :maxdepth: 2
 
    material
+   field_inf_sample
    dDCIM
+   

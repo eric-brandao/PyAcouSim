@@ -19,6 +19,7 @@ import numpy as np
 import matplotlib.pyplot as plt
 from tqdm import tqdm
 from pyacoucore import utils
+from pyacoucore.plotting import plot_spk_all_recs
 
 class dDCIM:
     r"""
@@ -83,6 +84,23 @@ class dDCIM:
         Complex sound pressure spectra at all receivers,
         with shape (N_rec, N_freq). Available after sound
         pressure spectra have been computed.
+    uz_mtx : numpy.ndarray, shape (N_rec, N_freq)
+        Complex normalized vertical particle velocity spectra.
+        Each row corresponds to a receiver and each column to
+        a frequency. The adopted convention is
+    z_mtx : numpy.ndarray, shape (N_rec, N_freq)
+        Complex normalized acoustic impedance at all receiver
+        positions and frequencies. Each row corresponds to a
+        receiver and each column to a frequency.
+        Available after calling ``compute_impedance`` or
+        ``add_noise`` when particle velocity data are available.
+
+        .. math::
+
+            \\tilde{u}_z = -\\rho_0 c_0 u_z.
+
+        Available after calling a spectral particle velocity
+        prediction method.
 
     Notes
     -----
@@ -679,6 +697,47 @@ class dDCIM:
         iq = (np.exp(-1j * k * r)) / r
         return iq
 
+    def kernel_uz(self, k, r, dz):
+        """
+        Evaluate the normalized vertical particle velocity kernel.
+
+        The kernel is obtained by analytically differentiating
+        the spherical wave pressure kernel with respect to the
+        receiver height.
+
+        Parameters
+        ----------
+        k : float
+            Acoustic wavenumber in air, in rad/m.
+        r : float, complex or numpy.ndarray
+            Distance between the real or complex source and
+            the receiver, in meters.
+        dz : float, complex or numpy.ndarray
+            Vertical coordinate of the source minus the vertical
+            coordinate of the receiver, in meters.
+
+        Returns
+        -------
+        uz : complex or numpy.ndarray
+            Normalized vertical particle velocity kernel.
+
+        Notes
+        -----
+        The kernel is defined as
+
+        .. math::
+
+            G_u(k,r,\\Delta z) =
+            \\frac{e^{-jkr}}{r}
+            \\left(1 + \\frac{1}{jkr}\\right)
+            \\frac{\\Delta z}{r}.
+
+        The adopted convention corresponds to normalized particle
+        velocity directed towards the sample.
+        """
+        iq = self.kernel_p(k, r) * (1 + 1/(1j*k*r)) * dz/r
+        return iq
+
     def get_cplx_rec_parameters(self, bn):
         r"""
         Calculate the complex distances between the image
@@ -801,6 +860,57 @@ class dDCIM:
         pcim = g_mtx @ an
         pres = self.kernel_p(k, self.r1) + pcim
         return pres
+
+    def predict_uz(self, k, Vp_sampled):
+        """
+        Predict the normalized vertical particle velocity.
+
+        The complex image amplitudes and locations are obtained
+        from the sampled reflection coefficient using the Matrix
+        Pencil Method. The particle velocity is calculated by
+        superposing the contributions of the real source and
+        the complex image sources.
+
+        This method is independent of the material configuration.
+
+        Parameters
+        ----------
+        k : float
+            Acoustic wavenumber in air, in rad/m.
+        Vp_sampled : numpy.ndarray
+            Complex reflection coefficient sampled along the
+            modified integration path.
+
+        Returns
+        -------
+        uz : numpy.ndarray, shape (N_rec,)
+            Complex normalized vertical particle velocity at
+            all receiver positions.
+
+        See Also
+        --------
+        predict_p
+        kernel_uz
+        compute_AnBn
+        compute_anbn
+        """
+
+        # Compute complex image amplitudes and positions
+        An, Bn = self.compute_AnBn(Vp_sampled)
+        an, bn = self.compute_anbn(An, Bn, k)
+        # Complex image distances
+        dn = self.get_cplx_rec_parameters(bn)
+        # Vertical distances to the complex images
+        dz_n = -(self.hs + self.zr[:, None] + 1j*bn[None, :])
+        # Particle velocity from complex images
+        g_mtx = self.kernel_uz(k, dn, dz_n)
+        uz_cim = g_mtx @ an
+
+        # Particle velocity from the real source
+        uz_direct = self.kernel_uz(
+            k, self.r1, self.hs - self.zr
+        )
+        return uz_direct + uz_cim
     
     def predict_p_lr(self, k, beta):
         """
@@ -835,9 +945,41 @@ class dDCIM:
         """
         # Sample Vp
         Vp_sampled = self.sample_Vp_lr(k = k, beta = beta)
-        # Compute source amplitudes
+        # Compute pressure
         pres = self.predict_p(k, Vp_sampled)
         return pres
+
+    def predict_uz_lr(self, k, beta):
+        """
+        Predict particle velocity above a locally reacting surface.
+
+        Calculate the normalized vertical particle velocity at
+        all receiver positions for a single frequency.
+
+        Parameters
+        ----------
+        k : float
+            Acoustic wavenumber in air, in rad/m.
+        beta : complex
+            Normalized surface admittance of the material.
+
+        Returns
+        -------
+        uz : numpy.ndarray, shape (N_rec,)
+            Complex normalized vertical particle velocity at
+            all receiver positions.
+
+        See Also
+        --------
+        predict_p_lr
+        predict_uz
+        sample_Vp_lr
+        """
+        # Sample Vp
+        Vp_sampled = self.sample_Vp_lr(k=k, beta=beta)
+        # Compute z-velocity
+        uz = self.predict_uz(k, Vp_sampled)
+        return uz
     
     def predict_p_spk_lr(self):
         r"""
@@ -885,6 +1027,39 @@ class dDCIM:
                                                      beta = beta)
             bar.update(1)
         bar.close()
+
+    def predict_uz_spk_lr(self):
+        """
+        Predict particle velocity spectra above a locally reacting surface.
+
+        Calculate the normalized vertical particle velocity at
+        all receiver positions and frequencies using the
+        material's normal-incidence surface impedance.
+
+        The results are stored in the attribute ``uz_mtx``,
+        with shape (N_rec, N_freq). Each row corresponds to a
+        receiver and each column to a frequency.
+
+        Notes
+        -----
+        The material's surface impedance must have been
+        calculated before calling this method.
+
+        See Also
+        --------
+        predict_uz_lr
+        predict_p_spk_lr
+        """
+
+        self.uz_mtx = np.zeros((self.receivers.coord.shape[0],
+                                len(self.controls.k0)), dtype=complex)
+        bar = tqdm(total=len(self.controls.k0), desc='Calculating velocity spectra (LR)',
+                   ascii=False)
+        for jk, k0 in enumerate(self.controls.k0):
+            beta = (self.controls.rho0 * self.controls.c0/ self.material.Zs[0, jk])
+            self.uz_mtx[:, jk] = self.predict_uz_lr(k=k0, beta=beta)
+            bar.update(1)
+        bar.close()
     
     def predict_p_nlr_layer(self, k, k_p, rho_p, t_p):
         """
@@ -927,6 +1102,44 @@ class dDCIM:
         # Compute source amplitudes
         pres = self.predict_p(k, Vp_sampled)
         return pres
+
+    def predict_uz_nlr_layer(self, k, k_p, rho_p, t_p):
+        """
+        Predict particle velocity above a non-locally reacting layer.
+
+        Calculate the normalized vertical particle velocity at
+        all receiver positions for a single frequency, considering
+        an infinite material layer over a rigid backing.
+
+        Parameters
+        ----------
+        k : float
+            Acoustic wavenumber in air, in rad/m.
+        k_p : complex
+            Characteristic wavenumber of the material, in rad/m.
+        rho_p : complex
+            Effective characteristic density of the material,
+            in kg/m^3.
+        t_p : float
+            Material layer thickness, in meters.
+
+        Returns
+        -------
+        uz : numpy.ndarray, shape (N_rec,)
+            Complex normalized vertical particle velocity at
+            all receiver positions.
+
+        See Also
+        --------
+        predict_p_nlr_layer
+        predict_uz
+        sample_Vp_nlr_layer
+        """
+
+        Vp_sampled = self.sample_Vp_nlr_layer(
+            k=k, k_p=k_p, rho_p=rho_p, t_p=t_p)
+        uz = self.predict_uz(k, Vp_sampled)
+        return uz
     
     def predict_p_spk_nlr_layer(self):
         """
@@ -971,38 +1184,141 @@ class dDCIM:
             bar.update(1)
         bar.close()
 
-    def add_noise(self, snr=30, seed=0):
-        r"""
-        Add complex Gaussian noise to the simulated pressure spectra.
+    def predict_uz_spk_nlr_layer(self):
+        """
+        Predict particle velocity spectra above a non-locally reacting layer.
 
-        Noise is added independently at each frequency using
-        :func:`pyacoucore.utils.add_noise`.
+        Calculate the normalized vertical particle velocity at
+        all receiver positions and frequencies, considering an
+        infinite material layer over a rigid backing.
+
+        The results are stored in the attribute ``uz_mtx``,
+        with shape (N_rec, N_freq). Each row corresponds to a
+        receiver and each column to a frequency.
+
+        Notes
+        -----
+        The material's characteristic wavenumber, effective
+        density and layer thickness must be defined before
+        calling this method.
+
+        See Also
+        --------
+        predict_uz_nlr_layer
+        predict_p_spk_nlr_layer
+        """
+
+        self.uz_mtx = np.zeros((self.receivers.coord.shape[0],
+            len(self.controls.k0)), dtype=complex)
+
+        bar = tqdm(total=len(self.controls.k0),
+                   desc='Calculating velocity spectra (NLR)', ascii=False)
+
+        for jk, k0 in enumerate(self.controls.k0):
+            self.uz_mtx[:, jk] = self.predict_uz_nlr_layer(
+                k=k0, k_p=self.material.kp[jk],
+                rho_p=self.material.rhop[jk], t_p=self.material.thickness)
+            bar.update(1)
+        bar.close()
+
+    def compute_impedance(self):
+        """
+        Calculate the normalized acoustic impedance at all receivers.
+
+        The impedance is calculated from the ratio between the
+        sound pressure and the normalized vertical particle velocity.
+
+        Raises
+        ------
+        AttributeError
+            If the sound pressure or particle velocity has not
+            been calculated.
+
+        Notes
+        -----
+        The normalized impedance is defined as
+
+        .. math::
+
+            Z_{\\mathrm{norm}} = \\frac{p}{\\tilde{u}_z},
+
+        where the adopted particle velocity convention is
+
+        .. math::
+
+            \\tilde{u}_z = -\\rho_0 c_0 u_z.
+
+        The results are stored in the attribute ``z_mtx``.
+
+        The calculated impedance corresponds to the local
+        pressure-to-velocity ratio at the receiver positions,
+        not necessarily to the material's surface impedance.
+
+        Zero particle velocities may result in non-finite values.
+        """
+        if not hasattr(self, 'pres_mtx'):
+            raise AttributeError('Sound pressure not calculated.')
+        if not hasattr(self, 'uz_mtx'):
+            raise AttributeError('Particle velocity not calculated.')
+        self.z_mtx = self.pres_mtx / self.uz_mtx
+
+    def add_noise(self, snr=30, seed=0):
+        """
+        Add Gaussian noise to the simulated acoustic quantities.
+
+        Noise is added to the sound pressure spectra. If particle
+        velocity spectra are available, the normalized impedance
+        is calculated before adding independent noise to the
+        pressure, particle velocity and impedance spectra.
 
         Parameters
         ----------
         snr : float, default=30
-            Target signal-to-noise ratio, in dB, at each frequency.
+            Target signal-to-noise ratio, in dB.
         seed : int or None, default=0
-            Random seed for reproducible noise generation.
+            Seed for the random number generator. If None,
+            the generator is initialized using random entropy.
+
+        Raises
+        ------
+        AttributeError
+            If the sound pressure has not been calculated.
 
         Notes
         -----
-        At each frequency, the noise vector is scaled to satisfy
+        The prescribed SNR is enforced independently for each
+        acoustic quantity and frequency, considering all receivers.
 
-        .. math::
+        The attributes ``pres_mtx``, ``uz_mtx`` and ``z_mtx``
+        are overwritten with their noisy counterparts whenever
+        applicable.
 
-            \|\mathbf{n}(f)\|_2 =
-            10^{-\mathrm{SNR}/20}\|\mathbf{p}(f)\|_2.
+        Noise is added directly to the impedance calculated before
+        perturbing the pressure and particle velocity. Therefore,
+        the noisy impedance is not necessarily equal to the ratio
+        between the noisy pressure and particle velocity.
 
-        The pressure spectra must have been previously calculated.
-        The noisy pressure spectra overwrite the attribute
-        ``pres_mtx``, preserving its shape (N_rec, N_freq).
+        See Also
+        --------
+        compute_impedance
+        pyacoucore.utils.add_noise
         """
-        rng = np.random.default_rng(seed)
+        if not hasattr(self, 'pres_mtx'):
+            raise AttributeError('Calculate the sound pressure before adding noise.')
 
+        rng = np.random.default_rng(seed)
+        has_uz = hasattr(self, 'uz_mtx')
+
+        # Calculate impedance from clean data
+        if has_uz:
+            self.compute_impedance()
+
+        # Add noise at each frequency
         for jf in range(self.pres_mtx.shape[1]):
-            self.pres_mtx[:, jf] = utils.add_noise(
-                self.pres_mtx[:, jf], snr=snr, seed=rng)
+            self.pres_mtx[:, jf] = utils.add_noise(self.pres_mtx[:, jf], snr=snr, seed=rng)
+            if has_uz:
+                self.uz_mtx[:, jf] = utils.add_noise(self.uz_mtx[:, jf], snr=snr, seed=rng)
+                self.z_mtx[:, jf] = utils.add_noise(self.z_mtx[:, jf], snr=snr, seed=rng)
     
     def _add_noise(self, snr=30, uncorr=False):
         """
@@ -1078,57 +1394,43 @@ class dDCIM:
             Frequency axis limits in Hz.
         ylims : tuple, optional
             Pressure magnitude axis limits.
-
-        Returns
-        -------
-        fig : matplotlib.figure.Figure
-            Figure containing the pressure spectra.
-        ax : numpy.ndarray
-            Two-dimensional array of subplot axes.
         """
-        n_rec = self.receivers.coord.shape[0]
-        n_axes = nrows * ncols
+        pres_dB = 20*np.log10(np.abs(self.pres_mtx))
+        fig, ax = plot_spk_all_recs(self.controls.freq, pres_dB, 
+                                    nrows=nrows, ncols=ncols, figsize = figsize, 
+                                    xlims=xlims, ylims=ylims,
+                                    ylabel=r"$|p|$ [dB]", label_prefix='R.',
+                                    legend=True)
+        return fig, ax
 
-        # Distribute receiver indices among axes
-        rec_groups = np.array_split(np.arange(n_rec), n_axes)
+    def plot_uz_magnitude(self, nrows=2, ncols=2,
+                        figsize=None, xlims=None, ylims=None):
+        """
+        Plot the z component of particle velocity magnitude spectra at all receivers.
 
-        if figsize is None:
-            figsize = (5 * ncols, 3 * nrows)
 
-        fig, ax = plt.subplots(nrows, ncols, figsize=figsize,
-                            squeeze=False, sharex=True, sharey=True)
+        The receiver spectra are distributed as evenly as possible
+        among the specified subplot axes.
 
-        # Loop over subplots
-        for axis, rec_ids in zip(ax.flat, rec_groups):
-
-            # Hide unused axes
-            if len(rec_ids) == 0:
-                axis.set_visible(False)
-                continue
-
-            # Plot receiver spectra
-            for jr in rec_ids:
-                axis.semilogx(self.controls.freq,
-                    20*np.log10(np.abs(self.pres_mtx[jr, :])),
-                    linewidth=1.0, label=f"R {jr}")
-
-            #axis.set_title(f"Receivers {rec_ids[0]}–{rec_ids[-1]}", fontsize = 6)
-            axis.grid(True, linestyle="--", alpha=0.5)
-            axis.legend(fontsize=6)
-
-            if xlims is not None:
-                axis.set_xlim(xlims)
-
-            if ylims is not None:
-                axis.set_ylim(ylims)
-
-        for col in range(ncols):
-            ax[nrows-1, col].set_xlabel("Frequency [Hz]")
-        for row in range(nrows):
-            ax[row, 0].set_ylabel(r"$20\log(|p|)$")
-
-        fig.tight_layout()
-
+        Parameters
+        ----------
+        nrows : int, optional
+            Number of subplot rows. Default is 2.
+        ncols : int, optional
+            Number of subplot columns. Default is 2.
+        figsize : tuple, optional
+            Figure size in inches. If None, calculated automatically.
+        xlims : tuple, optional
+            Frequency axis limits in Hz.
+        ylims : tuple, optional
+            Pressure magnitude axis limits.
+        """
+        uz_dB = 20*np.log10(np.abs(self.uz_mtx))
+        fig, ax = plot_spk_all_recs(self.controls.freq, uz_dB, 
+                                    nrows=nrows, ncols=ncols, figsize = figsize, 
+                                    xlims=xlims, ylims=ylims,
+                                    ylabel=r"$|u_z|$ [dB]", label_prefix='R.',
+                                    legend=True)
         return fig, ax
     
     def save(self, filename='dDCISM', path=''):

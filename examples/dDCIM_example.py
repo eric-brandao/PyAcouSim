@@ -24,7 +24,9 @@ field = dDCIM(controls = controls, material = material,
                          T0 = 7.5, dt = 0.1, tol = 1e-10, gamma=1.0)
 #field.predict_p_spk_lr()
 field.predict_p_spk_nlr_layer()
+field.predict_uz_spk_nlr_layer()
 field.add_noise(snr = 30)
 field.plot_pressure_magnitude(nrows=7, ncols=7, figsize = (12,9))
+field.plot_uz_magnitude(nrows=7, ncols=7, figsize = (12,9))
 plt.show()
 
